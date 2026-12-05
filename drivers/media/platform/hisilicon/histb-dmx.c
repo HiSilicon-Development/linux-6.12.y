@@ -2161,6 +2161,20 @@ static int histb_dmx_stop_feed(struct dvb_demux_feed *feed)
  * 只对"这个 PID 确实配了解扰"的包清（input->ca_pid_slot[pid] >= 0），
  * PAT/PMT/ECM 这些明文 PID 本来就该是 0，不动它们。
  * 只清 byte3 的 bit7:6，AFC(5:4)、CC(3:0) 和 payload 都不碰。
+ *
+ * 什么时候**不能**清（2026-12-05）
+ * -----------------------------
+ * 只有硬件真的解了扰才清。判据就是 input->descrambled_record_mode，
+ * 它由 histb_dmx_sync_record_mode_locked() 按
+ *   descramble = uses_hardware_ca() && select_pid()
+ * 算出来，为真时 DMX_CTRL_FUNC 的 rec_type 是 DESCRAM_TS(1)，
+ * 为假时是 SCRAM_TS(3)/ALL_TS(4)——硬件只搬包、不解扰。
+ *
+ * 典型反例：tvh 的 caclient_capmt 连**远程** OSCam，CW 在用户态（tvh 自己
+ * 用 libdvbcsa 解），板上根本没人调 CA_SET_PID ⇒ rec_type=3、payload 仍是密文。
+ * 此时若照旧清 SC，tvh 的 descrambler_descramble() 看到 (tsb[3]&0x80)==0
+ * 就当成明文直接下发，播放器拿到的是密文 ⇒ 全黑；而且 tvh 侧无法自愈。
+ * 不清 SC 则 tvh 走软件解扰（SC=2/3 都认），画面正常。
  */
 static void histb_dmx_clear_sc(struct histb_dmx_input *input, u8 *p, u32 len)
 {
@@ -2201,7 +2215,13 @@ static void histb_dmx_deliver(struct histb_dmx_input *input,
 	if (!len)
 		return;
 	input->bytes_done += len;
-	histb_dmx_clear_sc(input, buffer->cpu + offset, len);
+	/*
+	 * 硬件解扰（DESCRAM_TS）时才清 SC：芯片只换 payload 不改 TS 头。
+	 * SCRAM_TS/ALL_TS 说明这颗 demux 只是搬运，payload 仍是密文，
+	 * 必须把 SC 原样留给上层软件解扰（tvh caclient + 远程 OSCam）。
+	 */
+	if (input->descrambled_record_mode)
+		histb_dmx_clear_sc(input, buffer->cpu + offset, len);
 	dvb_dmx_swfilter_packets(&input->demux, buffer->cpu + offset,
 				len / HISTB_TS_PACKET_SIZE);
 }
