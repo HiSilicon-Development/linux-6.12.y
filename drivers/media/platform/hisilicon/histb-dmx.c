@@ -6,6 +6,7 @@
  * drv_demux_func.c for Hi3798CV200.
  */
 
+#include <linux/arm-smccc.h>
 #include <linux/bitfield.h>
 #include <linux/bitmap.h>
 #include <linux/clk.h>
@@ -16,7 +17,6 @@
 #include <linux/i2c.h>
 #include <linux/iopoll.h>
 #include <linux/interrupt.h>
-#include <linux/kref.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -32,7 +32,6 @@
 #include <media/dvb_demux.h>
 #include <media/dvb_frontend.h>
 #include <media/dvbdev.h>
-#include <media/hi3130.h>
 #include <media/mxl214.h>
 
 #define HISTB_DMX_MAX_INPUTS		6
@@ -85,7 +84,6 @@
 #define HISTB_TS_DATA_LINE_0		BIT(30)
 #define HISTB_TS_PORT_ENABLE		BIT(31)
 #define HISTB_TS_COUNTER_START		1
-
 
 #define HISTB_SWITCH_CFG0		0x3a00
 #define HISTB_SWITCH_CFG1		0x3a04
@@ -141,6 +139,9 @@
 #define HISTB_DMX_CA_HARDONLY_CSA2	BIT(0)
 #define HISTB_DMX_CA_DISABLE_CSA2	BIT(8)
 
+/* Secure (encrypted) CW registers for ADVCA hardware. 只有安全态能写，
+ * 内核侧用不到；这里只留注释说明它们的地址，避免再被误当成可用寄存器。 */
+
 /* CA_SET_PID was removed from current UAPI, but OSCam still uses its ABI. */
 struct histb_ca_pid {
 	u32 pid;
@@ -148,6 +149,48 @@ struct histb_ca_pid {
 };
 
 #define HISTB_CA_SET_PID	_IOW('o', 135, struct histb_ca_pid)
+
+/* Secure (encrypted) CW descriptor for ADVCA hardware */
+struct histb_ca_descr_enc {
+	u32 index;
+	u32 parity;
+	u8 cw[8];
+	u32 ca_type;
+	u32 keyladder_level;
+	u32 encrypted;
+};
+
+#define HISTB_CA_SET_DESCR_ENC	_IOW('o', 136, struct histb_ca_descr_enc)
+
+/* Session key (16 B) handed over by the smartcard reader.
+ * 卡端送来的 16 字节会话密钥（SK），装进 ADVCA 密钥梯。
+ * 必须与本机解扰处于同一次上电会话：SK 只影响后续写入的密文 CW，
+ * 换 SK 不会回溯已经解好的槽。 */
+struct histb_ca_sk {
+	u8 sk[16];
+};
+
+#define HISTB_CA_SET_SK		_IOW('o', 137, struct histb_ca_sk)
+
+/* ADVCA key ladder via EL3 monitor (SIP service).
+ * 与用户态 /dev/cv200ca 完全同一条路：EL1 直接 SMC 进 EL3。
+ *   cmd 1: a2 忽略, a3..a6 = 16 B SK                    -> a0 = 状态(低 4 位非 0 即失败)
+ *          a1 = 执行完后的 CW_SECURE_FLAG 读回值
+ *          （EL3 在两次 MISC 传输之后把全部密钥组置为吃密文）
+ *   cmd 2: a2 = key_addr = 槽*2+奇偶, a3..a6 = 8 B 密文 CW（后 8 B 补零）
+ *          EL3 用当前 TSK 解出明文 CW 并写进该密钥组      -> a0 = 状态
+ *   cmd 3: a2 = 密钥组(0..31), a3 = 魔数                -> a0 = 状态
+ *          走安全态 CW 寄存器把该组清空。非安全态写 0x3B80 只落在
+ *          明文密钥 RAM，吃密文的组根本不读它，所以只能由 EL3 做。
+ * 注意 cmd2 解的是"卡给的密文 CW"（= ECM 里的 16 B），不是明文；
+ * 明文 CW 在 root key 里，Linux 侧永远看不到。 */
+#define HISTB_ADVCA_SIP		0xc200a001UL
+#define HISTB_ADVCA_CMD_SK	1
+#define HISTB_ADVCA_CMD_CW	2
+#define HISTB_ADVCA_CMD_CLEAR	3
+#define HISTB_ADVCA_CLEAR_MAGIC	0x434c5247U	/* "CLRG" */
+
+
 
 #define HISTB_REC_BUF_SET(id)		(0x8400 + (id) * 4)
 #define HISTB_DMX_REC_SET(id)		(0x84d0 + (id) * 4)
@@ -273,6 +316,7 @@ struct histb_dmx_input {
 	s8 ca_slot_hw[HISTB_DMX_CA_SLOTS];
 	u8 ca_cw[HISTB_DMX_CA_SLOTS][2][8];
 	bool ca_cw_valid[HISTB_DMX_CA_SLOTS][2];
+	bool ca_cw_encrypted[HISTB_DMX_CA_SLOTS][2];
 
 	struct histb_ts_buffer buffers[HISTB_TS_BLOCK_COUNT];
 	struct histb_fq_desc *fq_desc;
@@ -288,7 +332,6 @@ struct histb_dmx_input {
 	u8 rec_id;
 
 	struct dvb_adapter adapter;
-	char adapter_name[32];
 	struct dvb_device *ca_devs[HISTB_DMX_CA_ALIASES];
 	struct dvb_demux demux;
 	struct dmxdev dmxdev;
@@ -296,7 +339,6 @@ struct histb_dmx_input {
 	struct dmx_frontend mem_frontend;
 	struct i2c_client *frontend_client;
 	struct dvb_frontend *frontend;
-	void (*frontend_release)(struct dvb_frontend *frontend);
 	bool adapter_registered;
 	unsigned int ca_registered;
 	unsigned int ca_open_count;
@@ -338,7 +380,6 @@ static int histb_dmx_flush_channel(struct histb_dmx *dmx,
 				   unsigned int channel_id);
 
 struct histb_dmx {
-	struct kref ref;
 	struct device *dev;
 	struct delayed_work partial_work;
 	void __iomem *regs;
@@ -351,6 +392,9 @@ struct histb_dmx {
 	struct mutex ca_lock; /* Serializes PID channels and clear-CW slots. */
 	struct histb_dmx_channel channels[HISTB_DMX_HW_CHANNELS];
 	DECLARE_BITMAP(ca_slots, HISTB_DMX_CA_SLOTS);
+	pid_t ca_owner;	/* tgid allowed to use CA when exclusive. */
+	pid_t ca_reject_logged;	/* last tgid we already logged a reject for. */
+	bool sec_flag_logged;	/* CW_SECURE_FLAG 读回值已打印过 */
 	u32 ca_info;
 	bool normal_csa2;
 	u32 irq_pending;
@@ -359,25 +403,19 @@ struct histb_dmx {
 	u32 active_oqs;
 	bool irq_live;
 	bool clear_engine_faulted;
-	bool removed; /* Admission and CA MMIO are serialized by ca_lock. */
 };
 
-static void histb_dmx_free_context(struct kref *ref)
-{
-	struct histb_dmx *dmx = container_of(ref, struct histb_dmx, ref);
-
-	put_device(dmx->dev);
-	kfree(dmx);
-}
-
-static void histb_dmx_put_context(void *data)
-{
-	struct histb_dmx *dmx = data;
-
-	kref_put(&dmx->ref, histb_dmx_free_context);
-}
-
 DVB_DEFINE_MOD_OPT_ADAPTER_NR(adapter_nr);
+
+/*
+ * CA 独占开关：1（缺省）= 只允许一个进程打开 ca 节点，
+ * 其他进程立即 -EBUSY；0 = 旧行为（允许多写者，会互相冲掉槽分配）。
+ * 用 histb-dmx.ca_exclusive=0 关掉。
+ */
+static bool ca_exclusive = true;
+module_param(ca_exclusive, bool, 0644);
+MODULE_PARM_DESC(ca_exclusive,
+		 "Only one process may open the CA device (default: 1)");
 
 static void histb_dmx_update_bits(struct histb_dmx *dmx, u32 offset,
 				  u32 mask, u32 value)
@@ -422,10 +460,7 @@ static void histb_dmx_write_cw_locked(struct histb_dmx *dmx,
 	unsigned int word;
 	u32 ctrl;
 
-	/* CV200 consumes the BSP's complete 16-byte key-register transaction.
-	 * The DVB CSA2 ABI supplies eight bytes; zero the unused tail without
-	 * reading past the userspace CW, including when clearing a key slot. */
-	for (word = 0; word < 4; word++) {
+	for (word = 0; word < 2; word++) {
 		ctrl = readl(dmx->regs + HISTB_DMX_CW_SET);
 		ctrl &= ~(HISTB_DMX_CW_WORD | HISTB_DMX_CW_PARITY |
 			  HISTB_DMX_CW_GROUP | HISTB_DMX_CW_TYPE |
@@ -436,20 +471,104 @@ static void histb_dmx_write_cw_locked(struct histb_dmx *dmx,
 			ctrl |= HISTB_DMX_CW_PARITY;
 
 		writel(ctrl, dmx->regs + HISTB_DMX_CW_SET);
-		writel(word < 2 ? get_unaligned_le32(cw + word * sizeof(u32)) : 0,
+		writel(get_unaligned_le32(cw + word * sizeof(u32)),
 		       dmx->regs + HISTB_DMX_CW_DATA);
 	}
 
 	readl(dmx->regs + HISTB_DMX_CW_DATA);
 }
 
-static void histb_dmx_clear_cw_locked(struct histb_dmx *dmx,
-				      unsigned int slot)
+/*
+ * Load the card's session key into the ADVCA key ladder.
+ * 把卡端会话密钥装进 ADVCA 密钥梯（EL3 cmd1）。
+ *
+ * 这是解扰的前置条件：cmd2 写密文 CW 时，硬件用这里的 SK 推导出的
+ * TSK 去解，没有 SK 只能解出垃圾（不报错，只是画面全黑）。
+ * EL3 在装完 SK 之后才把 CW_SECURE_FLAG 写满 0xFFFFFFFF（窗口只接受
+ * 一次写入，且密钥梯未 arm 时写进去会被丢弃），并把读回值放在 a1。
+ * 所以"哪些组吃密文"这件事不再由内核决定，*secure_flag 只用于打印。
+ */
+static int histb_dmx_advca_load_sk(const u8 sk[16], u32 *secure_flag)
 {
-	static const u8 zero_cw[8];
+	struct arm_smccc_res res;
 
-	histb_dmx_write_cw_locked(dmx, slot, 0, zero_cw);
-	histb_dmx_write_cw_locked(dmx, slot, 1, zero_cw);
+	arm_smccc_smc(HISTB_ADVCA_SIP, HISTB_ADVCA_CMD_SK, 0,
+		      get_unaligned_le32(sk), get_unaligned_le32(sk + 4),
+		      get_unaligned_le32(sk + 8), get_unaligned_le32(sk + 12),
+		      0, &res);
+	if (secure_flag)
+		*secure_flag = (u32)res.a1;
+	return (res.a0 & 0xf) ? -EIO : 0;
+}
+
+/*
+ * Clear one key group through the secure CW registers.
+ * 清一个密钥组（EL3 cmd3）。
+ *
+ * 明文寄存器 0x3B80/0x3B84 写全 0 只落在非安全密钥 RAM，而吃密文的组
+ * 读的是安全 RAM —— 也就是说内核"清槽"从来没真正清掉过。清空必须由
+ * EL3 走 0xF9C03E00/0x3E04 完成。组号 + 魔数一起送，避免旧调用误清。
+ */
+static int histb_dmx_advca_clear_group(unsigned int slot)
+{
+	struct arm_smccc_res res;
+
+	if (slot >= HISTB_DMX_CA_SLOTS)
+		return -EINVAL;
+
+	arm_smccc_smc(HISTB_ADVCA_SIP, HISTB_ADVCA_CMD_CLEAR, slot,
+		      HISTB_ADVCA_CLEAR_MAGIC, 0, 0, 0, 0, &res);
+	return (long)res.a0 < 0 ? (long)res.a0 : 0;
+}
+
+/*
+ * Write a *ciphertext* CW into a key group through the key ladder.
+ * 把密文 CW 经密钥梯写进指定密钥组（EL3 cmd2）。
+ *
+ * 和 histb_dmx_write_cw_locked() 的区别：那个走明文寄存器通道，
+ * 在 secure 模式下写进去的是"再被加密一次"的垃圾；这个走 DIN，
+ * 由 EL3 用 TSK 解出明文再落到组里。
+ *
+ * key_addr = slot * 2 + parity：一组两个槽位（奇/偶）连续编号。
+ */
+static int histb_dmx_write_cw_enc_locked(unsigned int slot,
+					 unsigned int parity, const u8 cw[8])
+{
+	struct arm_smccc_res res;
+
+	if (slot >= HISTB_DMX_CA_SLOTS || parity > 1)
+		return -EINVAL;
+
+	arm_smccc_smc(HISTB_ADVCA_SIP, HISTB_ADVCA_CMD_CW,
+		      slot * 2 + parity,
+		      get_unaligned_le32(cw), get_unaligned_le32(cw + 4),
+		      0, 0, 0, &res);
+	return (res.a0 & 0xf) ? -EIO : 0;
+}
+
+/*
+ * Re-program an already known CW after the slot was (re)allocated.
+ * 槽刚分配/复用时把之前记住的 CW 重新写一遍。
+ *
+ * 必须区分明文和密文两条通道：secure 模式下用明文通道写密文
+ * 等于把垃圾再加密一次，画面全黑且没有任何报错。
+ */
+static void histb_dmx_replay_cw_locked(struct histb_dmx *dmx,
+				       struct histb_dmx_input *input,
+				       unsigned int index, unsigned int slot)
+{
+	unsigned int parity;
+
+	for (parity = 0; parity < 2; parity++) {
+		if (!input->ca_cw_valid[index][parity])
+			continue;
+		if (input->ca_cw_encrypted[index][parity])
+			histb_dmx_write_cw_enc_locked(slot, parity,
+						      input->ca_cw[index][parity]);
+		else
+			histb_dmx_write_cw_locked(dmx, slot, parity,
+						  input->ca_cw[index][parity]);
+	}
 }
 
 static int histb_dmx_alloc_ca_slot_locked(struct histb_dmx_input *input,
@@ -463,21 +582,32 @@ static int histb_dmx_alloc_ca_slot_locked(struct histb_dmx_input *input,
 	if (input->ca_slot_hw[index] >= 0)
 		return input->ca_slot_hw[index];
 
-	slot = find_first_zero_bit(dmx->ca_slots, HISTB_DMX_CA_SLOTS);
+	/*
+	 * Fixed index -> slot mapping when the slot is free.
+	 * index 空闲时就把 index 直接当槽号用。
+	 *
+	 * 为什么：这块 DMX 的输入 0 只认 0 号组的密钥（实测 port0 + 组1/2/3
+	 * 全黑）。原先靠用户态"开机按 port 顺序各预占一组"来把组号钉成
+	 * port 号，那是用户态在替驱动维持不变式，一重启顺序一变就漂。
+	 * 让 index==slot 之后，调用方按 adapter 号请求 index 即可稳定拿到
+	 * 同一号槽，不再需要预占。
+	 *
+	 * index 已被别的 input 占走时才退回"第一个空槽"——保留原有的
+	 * 兼容路径，不至于因为撞号直接失败。
+	 */
+	if (!test_bit(index, dmx->ca_slots))
+		slot = index;
+	else
+		slot = find_first_zero_bit(dmx->ca_slots, HISTB_DMX_CA_SLOTS);
 	if (slot == HISTB_DMX_CA_SLOTS)
 		return -ENOSPC;
 
 	__set_bit(slot, dmx->ca_slots);
 	input->ca_slot_hw[index] = slot;
-	histb_dmx_clear_cw_locked(dmx, slot);
+	histb_dmx_advca_clear_group(slot);
 	/* The original normal CSA2 API defaults to OPEN (48-bit) entropy. */
 	histb_dmx_update_bits(dmx, HISTB_DMX_CA_ENTROPY, BIT(slot), 0);
-	if (input->ca_cw_valid[index][0])
-		histb_dmx_write_cw_locked(dmx, slot, 0,
-					  input->ca_cw[index][0]);
-	if (input->ca_cw_valid[index][1])
-		histb_dmx_write_cw_locked(dmx, slot, 1,
-					  input->ca_cw[index][1]);
+	histb_dmx_replay_cw_locked(dmx, input, index, slot);
 
 	return slot;
 }
@@ -502,6 +632,11 @@ static void histb_dmx_set_channel_ca_locked(struct histb_dmx_input *input,
 	histb_dmx_update_bits(dmx, HISTB_DMX_PID_CTRL(channel_id), mask,
 			      FIELD_PREP(HISTB_DMX_PID_CW_INDEX, slot) |
 			      HISTB_DMX_PID_DESCRAMBLE);
+	pr_debug("histb-dmx CA: set_ch_ca port%u ch%u slot=%d mask=%08x val=%08x -> 回读=%08x\n",
+		input->port, channel_id, slot, mask,
+		(u32)(FIELD_PREP(HISTB_DMX_PID_CW_INDEX, slot) |
+		      HISTB_DMX_PID_DESCRAMBLE),
+		readl(dmx->regs + HISTB_DMX_PID_CTRL(channel_id)));
 }
 
 static void histb_dmx_set_channel_record_locked(struct histb_dmx_input *input,
@@ -522,6 +657,10 @@ static void histb_dmx_program_channel_locked(struct histb_dmx_input *input,
 	int index = input->ca_pid_slot[pid];
 	int slot = index >= 0 ? input->ca_slot_hw[index] : -1;
 	u32 ctrl;
+
+	pr_debug("histb-dmx CA: program port%u ch%u pid%04x index=%d ca_slot_hw[index]=%d slot=%d\n",
+		input->port, channel_id, pid, index,
+		index >= 0 ? input->ca_slot_hw[index] : -99, slot);
 
 	ctrl = FIELD_PREP(HISTB_DMX_PID_DATA_TYPE, 1) |
 	       FIELD_PREP(HISTB_DMX_PID_AF_MODE, 1) |
@@ -664,7 +803,7 @@ static void histb_dmx_release_ca_slot_locked(struct histb_dmx_input *input,
 		if (input->ca_pid_slot[pid] == index)
 			return;
 
-	histb_dmx_clear_cw_locked(dmx, slot);
+	histb_dmx_advca_clear_group(slot);
 	histb_dmx_update_bits(dmx, HISTB_DMX_CA_ENTROPY, BIT(slot), 0);
 	__clear_bit(slot, dmx->ca_slots);
 	input->ca_slot_hw[index] = -1;
@@ -686,6 +825,7 @@ static void histb_dmx_reset_ca_locked(struct histb_dmx_input *input)
 	memset(input->ca_pid_slot, -1, sizeof(input->ca_pid_slot));
 	memset(input->ca_cw, 0, sizeof(input->ca_cw));
 	memset(input->ca_cw_valid, 0, sizeof(input->ca_cw_valid));
+	memset(input->ca_cw_encrypted, 0, sizeof(input->ca_cw_encrypted));
 	for (index = 0; index < HISTB_DMX_CA_SLOTS; index++)
 		histb_dmx_release_ca_slot_locked(input, index);
 }
@@ -738,7 +878,17 @@ static int histb_dmx_ca_set_pid_locked(struct histb_dmx_input *input,
 	if (old_index >= 0 && old_index != ca_pid->index)
 		histb_dmx_release_ca_slot_locked(input, old_index);
 
-	return 0;
+	/*
+	 * Return the hardware slot so the caller never has to guess or
+	 * re-read registers. index -> slot is 1:1 only while the slot is
+	 * free; under contention we fall back to the first free bit, and
+	 * only the driver knows which one that was.
+	 * 把硬件槽号直接返回给调用方：正常情况下 index==slot，但槽被占时
+	 * 驱动会退回"第一个空槽"，只有驱动自己知道最终落在哪。
+	 * 调用方拿这个返回值写 CW 即可，不必再去 /dev/regdump 反查。
+	 * index < 0 是解绑，没有槽号，返回 0。
+	 */
+	return ca_pid->index >= 0 ? slot : 0;
 }
 
 static int histb_dmx_ca_ioctl(struct file *file, unsigned int cmd, void *arg)
@@ -748,20 +898,13 @@ static int histb_dmx_ca_ioctl(struct file *file, unsigned int cmd, void *arg)
 	struct histb_dmx *dmx = input->dmx;
 	int ret = 0;
 
-	if (READ_ONCE(dmx->removed))
-		return -ENODEV;
-
 	switch (cmd) {
 	case CA_RESET:
 		mutex_lock(&input->lock);
 		mutex_lock(&dmx->ca_lock);
-		if (dmx->removed) {
-			ret = -ENODEV;
-		} else {
-			histb_dmx_reset_ca_locked(input);
-			if (input->running)
-				ret = histb_dmx_update_stream_mode_locked(input);
-		}
+		histb_dmx_reset_ca_locked(input);
+		if (input->running)
+			ret = histb_dmx_update_stream_mode_locked(input);
 		mutex_unlock(&dmx->ca_lock);
 		mutex_unlock(&input->lock);
 		break;
@@ -789,10 +932,6 @@ static int histb_dmx_ca_ioctl(struct file *file, unsigned int cmd, void *arg)
 			return -EINVAL;
 
 		mutex_lock(&dmx->ca_lock);
-		if (dmx->removed) {
-			ret = -ENODEV;
-			goto unlock_descr;
-		}
 		slot = histb_dmx_alloc_ca_slot_locked(input, descr->index);
 		if (slot < 0)
 			ret = slot;
@@ -803,16 +942,68 @@ static int histb_dmx_ca_ioctl(struct file *file, unsigned int cmd, void *arg)
 			memcpy(input->ca_cw[descr->index][descr->parity],
 			       descr->cw, sizeof(descr->cw));
 			input->ca_cw_valid[descr->index][descr->parity] = true;
+			input->ca_cw_encrypted[descr->index][descr->parity] = false;
 		}
-unlock_descr:
+		mutex_unlock(&dmx->ca_lock);
+		break;
+	}
+	case HISTB_CA_SET_DESCR_ENC: {
+		const struct histb_ca_descr_enc *descr = arg;
+		int slot;
+
+		if (descr->index >= HISTB_DMX_CA_SLOTS || descr->parity > 1)
+			return -EINVAL;
+
+		/*
+		 * encrypted == 0 时退化成普通 CA_SET_DESCR（明文 CW）。
+		 * 这样可以只用这一个 ioctl：调用方不必先判断本机是不是
+		 * secure 模式，密文/明文都往这里送。
+		 */
+		mutex_lock(&dmx->ca_lock);
+		slot = histb_dmx_alloc_ca_slot_locked(input, descr->index);
+		if (slot < 0)
+			ret = slot;
+		else if (descr->encrypted)
+			ret = histb_dmx_write_cw_enc_locked(slot, descr->parity,
+							    descr->cw);
+		else
+			histb_dmx_write_cw_locked(dmx, slot, descr->parity,
+						  descr->cw);
+		if (!ret) {
+			memcpy(input->ca_cw[descr->index][descr->parity],
+			       descr->cw, sizeof(descr->cw));
+			input->ca_cw_valid[descr->index][descr->parity] = true;
+			input->ca_cw_encrypted[descr->index][descr->parity] =
+				!!descr->encrypted;
+		}
+		mutex_unlock(&dmx->ca_lock);
+		break;
+	}
+	case HISTB_CA_SET_SK: {
+		const struct histb_ca_sk *sk = arg;
+		u32 secure_flag = 0;
+
+		mutex_lock(&dmx->ca_lock);
+		ret = histb_dmx_advca_load_sk(sk->sk, &secure_flag);
+		/*
+		 * EL3 在装完 SK 之后自己把全部密钥组置为吃密文，内核不再插手；
+		 * 这里只看读回值并打印一次。0xFFFFFFFF 之外的值意味着只有
+		 * 组 0 能解 —— 四路里会有三路黑屏，必须报出来。
+		 */
+		if (!ret && secure_flag != 0xffffffffU)
+			pr_warn("histb-dmx CA: CW_SECURE_FLAG=0x%08x（应为 ffffffff，只有组 0 吃密文）\n",
+				secure_flag);
+		else if (!ret && !dmx->sec_flag_logged) {
+			dmx->sec_flag_logged = true;
+			pr_info("histb-dmx CA: CW_SECURE_FLAG -> 0xFFFFFFFF（全部密钥组吃密文，EL3 侧完成）\n");
+		}
 		mutex_unlock(&dmx->ca_lock);
 		break;
 	}
 	case HISTB_CA_SET_PID:
 		mutex_lock(&input->lock);
 		mutex_lock(&dmx->ca_lock);
-		ret = dmx->removed ? -ENODEV :
-			histb_dmx_ca_set_pid_locked(input, arg);
+		ret = histb_dmx_ca_set_pid_locked(input, arg);
 		mutex_unlock(&dmx->ca_lock);
 		mutex_unlock(&input->lock);
 		break;
@@ -829,12 +1020,24 @@ unlock_descr:
 	return ret;
 }
 
+/* Number of CA fds held across all inputs of this demux.
+ * 本 demux 上所有 input 仍打开的 ca fd 总数。 */
+static int histb_dmx_ca_refs(struct histb_dmx *dmx)
+{
+	unsigned int port;
+	int n = 0;
+
+	for (port = 0; port < dmx->input_count; port++)
+		n += dmx->inputs[port].ca_open_count;
+
+	return n;
+}
+
 static int histb_dmx_ca_release(struct inode *inode, struct file *file)
 {
 	struct dvb_device *dvbdev = file->private_data;
 	struct histb_dmx_input *input;
 	struct histb_dmx *dmx;
-	int ret;
 
 	if (!dvbdev)
 		return -ENODEV;
@@ -844,51 +1047,84 @@ static int histb_dmx_ca_release(struct inode *inode, struct file *file)
 
 	mutex_lock(&input->lock);
 	mutex_lock(&dmx->ca_lock);
-	if (WARN_ON(!input->ca_open_count))
-		goto unlock;
+	if (WARN_ON(!input->ca_open_count)) {
+		mutex_unlock(&dmx->ca_lock);
+		mutex_unlock(&input->lock);
+		return dvb_generic_release(inode, file);
+	}
 
 	input->ca_open_count--;
 	/* Drop stale PID/CW state after the final CA alias is closed. */
-	if (!input->ca_open_count && !dmx->removed) {
+	if (!input->ca_open_count) {
 		histb_dmx_reset_ca_locked(input);
 		if (input->running)
 			histb_dmx_update_stream_mode_locked(input);
 	}
-unlock:
+	/* 全部 input 的 fd 都关掉了，才释放独占锁，允许别的进程接管。 */
+	if (!histb_dmx_ca_refs(dmx))
+		dmx->ca_owner = 0;
 	mutex_unlock(&dmx->ca_lock);
 	mutex_unlock(&input->lock);
 
-	ret = dvb_generic_release(inode, file);
-	histb_dmx_put_context(dmx);
-	return ret;
+	return dvb_generic_release(inode, file);
 }
 
 static int histb_dmx_ca_open(struct inode *inode, struct file *file)
 {
-	struct dvb_device *dvbdev;
+	struct dvb_device *dvbdev = file->private_data;
 	struct histb_dmx_input *input;
 	struct histb_dmx *dmx;
+	pid_t tgid;
 	int ret;
 
-	dvbdev = file->private_data;
 	if (!dvbdev)
 		return -ENODEV;
+
 	input = dvbdev->priv;
 	dmx = input->dmx;
+	tgid = task_tgid_nr(current);
 
+	/*
+	 * CA 独占：只有第一个打开 ca 节点的进程能继续用，其他一律 -EBUSY。
+	 *
+	 * 为什么要在驱动里做：解扰槽是全板共享的一张位图，谁都能写
+	 * PID_CTRL / 槽分配。以前靠用户态"把 16 个别名全抢光"来保证
+	 * 单写者，那是拿 fd 数量当互斥量 —— 别名数量是驱动内部实现细节，
+	 * 一改就失效。放在 open 里，语义就是"CA 归一个进程"。
+	 *
+	 * 检查必须放在 dvb_generic_open() **之前**：
+	 * dvb_device_open() 在 open 失败时会自己 dvb_device_put() 一次，
+	 * 如果这里先调 dvb_generic_open() 再调 dvb_generic_release() 回滚，
+	 * 就会重复 put → dvb_device 被释放 → 下一次 open 直接内核 oops
+	 * （实测 tvheadend 就是这么被打死的）。
+	 */
 	mutex_lock(&dmx->ca_lock);
-	if (dmx->removed) {
-		ret = -ENODEV;
-	} else {
-		ret = dvb_generic_open(inode, file);
-		if (!ret) {
-			kref_get(&dmx->ref);
-			input->ca_open_count++;
+	if (ca_exclusive && dmx->ca_owner && dmx->ca_owner != tgid) {
+		int owner = dmx->ca_owner;
+
+		/* tvheadend 会反复重试每个 ca 节点，按进程只打一次，
+		 * 否则一次启动就刷几百行 dmesg。 */
+		if (dmx->ca_reject_logged != tgid) {
+			dmx->ca_reject_logged = tgid;
+			pr_info("histb-dmx CA: 拒绝 pid %d（已归 pid %d 独占）\n",
+				tgid, owner);
 		}
+		mutex_unlock(&dmx->ca_lock);
+		return -EBUSY;
 	}
 	mutex_unlock(&dmx->ca_lock);
 
-	return ret;
+	ret = dvb_generic_open(inode, file);
+	if (ret)
+		return ret;
+
+	mutex_lock(&dmx->ca_lock);
+	if (ca_exclusive && !dmx->ca_owner)
+		dmx->ca_owner = tgid;
+	input->ca_open_count++;
+	mutex_unlock(&dmx->ca_lock);
+
+	return 0;
 }
 
 static const struct file_operations histb_dmx_ca_fops = {
@@ -1512,6 +1748,33 @@ static void histb_dmx_start_stream(struct histb_dmx_input *input)
 			      BIT(input->fq_id));
 	histb_dmx_update_bits(dmx, HISTB_OQ_ENABLE0, bit, bit);
 
+	/*
+	 * 多路解扰关键修复：硬件在 FQ/OQ 使能后会重新装载 PID 表，
+	 * 把 PID_CTRL 的 CW_INDEX 复位成 0（DESCRAMBLE 位保留）。
+	 *
+	 * 后果：所有 adapter 的通道最终都指向槽 0，只有一路的 CW 是对的，
+	 * 第 2 路起必然黑屏，而寄存器看着 "descr=1" 毫无异常。
+	 * 实测：program 时写入 0x1C185（槽 1），起流后回读 0x1C181（槽 0）；
+	 * 而在流运行中手工写 0x1C185 可以稳定保持 3 秒以上。
+	 *
+	 * 所以在使能之后，把本 input 所有已绑定 CA 的通道重新应用一次。
+	 */
+	{
+		unsigned int id;
+
+		for (id = 0; id < HISTB_DMX_HW_CHANNELS; id++) {
+			struct histb_dmx_channel *ch = &dmx->channels[id];
+			int idx, slot;
+
+			if (!ch->used || ch->input != input->port)
+				continue;
+			idx = input->ca_pid_slot[ch->pid];
+			slot = idx >= 0 ? input->ca_slot_hw[idx] : -1;
+			if (slot >= 0)
+				histb_dmx_set_channel_ca_locked(input, id, slot);
+		}
+	}
+
 	histb_dmx_set_dummy_sync(input, true);
 }
 
@@ -1759,10 +2022,6 @@ static int histb_dmx_start_feed(struct dvb_demux_feed *feed)
 
 	mutex_lock(&input->lock);
 	mutex_lock(&dmx->ca_lock);
-	if (dmx->removed) {
-		ret = -ENODEV;
-		goto unlock;
-	}
 	if (input->queue_faulted) {
 		ret = -EIO;
 		goto unlock;
@@ -1879,12 +2138,90 @@ static int histb_dmx_stop_feed(struct dvb_demux_feed *feed)
 	return ret;
 }
 
+/*
+ * 解扰后把 TS 头的 transport_scrambling_control 清 0。
+ *
+ * 为什么必须在这里做
+ * -----------------
+ * 这颗 DMX 的硬件解扰**只替换 payload，不回头改写 TS 头**。
+ * 实测把 PID_CTRL 的 data_type(1:0) × af_mode(9:8) 16 种组合、
+ * 以及 6.12 驱动从未写过的 ts_post_threshold(22:17)、ch_attri(25:23)、
+ * crc_mode(12:10) 全都试遍，SC 位始终是 2/3，从不变成 0。
+ * （原厂 reg 定义里 CH_HIS(0x3c00) 的 ts_scr_flag 只是只读状态位，
+ *   TS_POST 是给 CHAN_TYPE_POST 那种"后处理通道"用的，都与清 SC 无关。）
+ *
+ * 不改的后果
+ * ---------
+ * 下游看到 SC!=0 会认为这还是密流：
+ *   * tvheadend 没有 key 时 dr==NULL，SC!=0 的包被直接丢弃（return -1）；
+ *   * tvheadend 有 key 时，descrambler_descramble() 只挑 SC=11 的包再解一次，
+ *     SC=10 的包反而跳过 ⇒ 已经解好的流被解一半、毁一半；
+ *   * 播放器 / 录像机会尝试解密或拒播。
+ *
+ * 只对"这个 PID 确实配了解扰"的包清（input->ca_pid_slot[pid] >= 0），
+ * PAT/PMT/ECM 这些明文 PID 本来就该是 0，不动它们。
+ * 只清 byte3 的 bit7:6，AFC(5:4)、CC(3:0) 和 payload 都不碰。
+ *
+ * 什么时候**不能**清（2026-12-05）
+ * -----------------------------
+ * 只有硬件真的解了扰才清。判据就是 input->descrambled_record_mode，
+ * 它由 histb_dmx_sync_record_mode_locked() 按
+ *   descramble = uses_hardware_ca() && select_pid()
+ * 算出来，为真时 DMX_CTRL_FUNC 的 rec_type 是 DESCRAM_TS(1)，
+ * 为假时是 SCRAM_TS(3)/ALL_TS(4)——硬件只搬包、不解扰。
+ *
+ * 典型反例：tvh 的 caclient_capmt 连**远程** OSCam，CW 在用户态（tvh 自己
+ * 用 libdvbcsa 解），板上根本没人调 CA_SET_PID ⇒ rec_type=3、payload 仍是密文。
+ * 此时若照旧清 SC，tvh 的 descrambler_descramble() 看到 (tsb[3]&0x80)==0
+ * 就当成明文直接下发，播放器拿到的是密文 ⇒ 全黑；而且 tvh 侧无法自愈。
+ * 不清 SC 则 tvh 走软件解扰（SC=2/3 都认），画面正常。
+ */
+static void histb_dmx_clear_sc(struct histb_dmx_input *input, u8 *p, u32 len)
+{
+	u32 i;
+	u16 pid;
+
+	for (i = 0; i + HISTB_TS_PACKET_SIZE <= len; i += HISTB_TS_PACKET_SIZE) {
+		u8 *ts = p + i;
+
+		if (ts[0] != 0x47)
+			continue;
+		if (!(ts[3] & 0xc0))          /* 已经是明文，跳过 */
+			continue;
+		pid = ((ts[1] & 0x1f) << 8) | ts[2];
+		if (pid >= DMX_MAX_PID)
+			continue;
+		/*
+		 * 这里**不再**用 ca_pid_slot[pid] >= 0 做前置条件。
+		 *
+		 * 那个条件曾经把 tvheadend 卡死：tvh 自己开 demux 抓流，
+		 * 它建通道的那一刻 CA_SET_PID 还没被调用，ca_pid_slot[pid] == -1，
+		 * 于是前几个包 SC 保持 2/3（甚至 3，即 bit7=1）。
+		 * tvh 的 descrambler_descramble() 看到 bit7=1 就认为"需要密钥"，
+		 * 把包塞进缓冲等 key；而我们刻意不回传 CW（CW 只在硬件里用），
+		 * 它就永远等不到，dr_queue_total 越积越多，最后每 10 秒报一次
+		 * "cannot decode packets" 且一个字节都不输出 —— 无法自愈。
+		 *
+		 * 经过本 demux 的数据语义上只有两种：本来就是明文（PAT/PMT/ECM，
+		 * SC 已经是 0），或已被硬件解扰器解过。两种情况都该标 SC=0。
+		 */
+		ts[3] &= ~0xc0;
+	}
+}
+
 static void histb_dmx_deliver(struct histb_dmx_input *input,
 			      struct histb_ts_buffer *buffer, u32 offset, u32 len)
 {
 	if (!len)
 		return;
 	input->bytes_done += len;
+	/*
+	 * 硬件解扰（DESCRAM_TS）时才清 SC：芯片只换 payload 不改 TS 头。
+	 * SCRAM_TS/ALL_TS 说明这颗 demux 只是搬运，payload 仍是密文，
+	 * 必须把 SC 原样留给上层软件解扰（tvh caclient + 远程 OSCam）。
+	 */
+	if (input->descrambled_record_mode)
+		histb_dmx_clear_sc(input, buffer->cpu + offset, len);
 	dvb_dmx_swfilter_packets(&input->demux, buffer->cpu + offset,
 				len / HISTB_TS_PACKET_SIZE);
 }
@@ -2209,27 +2546,6 @@ static void histb_dmx_put_i2c_client(void *data)
 	put_device(&client->dev);
 }
 
-static void histb_dmx_release_frontend(struct dvb_frontend *frontend)
-{
-	struct histb_dmx_input *input =
-		container_of(frontend->dvb, struct histb_dmx_input, adapter);
-	struct histb_dmx *dmx = input->dmx;
-	void (*release)(struct dvb_frontend *) = input->frontend_release;
-
-#ifdef CONFIG_MEDIA_ATTACH
-	/* The core puts this wrapper after it returns, not the provider. */
-	__module_get(THIS_MODULE);
-#endif
-	input->frontend_release = NULL;
-	frontend->ops.release = release;
-	if (release) {
-		release(frontend);
-		dvb_detach(release);
-	}
-	/* The provider may have freed frontend; do not access it again. */
-	histb_dmx_put_context(dmx);
-}
-
 static void histb_dmx_put_frontend(void *data)
 {
 	struct histb_dmx_input *input = data;
@@ -2250,7 +2566,6 @@ static int histb_dmx_parse_frontend(struct histb_dmx_input *input,
 	struct i2c_client *client;
 	struct dvb_frontend *frontend;
 	struct of_endpoint remote = { };
-	bool is_hi3130;
 	int ret;
 
 	endpoint = of_graph_get_next_endpoint(np, NULL);
@@ -2273,9 +2588,7 @@ static int histb_dmx_parse_frontend(struct histb_dmx_input *input,
 				     np);
 	}
 
-	is_hi3130 = of_device_is_compatible(frontend_node, "hisilicon,hi3130");
-	if (!is_hi3130 &&
-	    !of_device_is_compatible(frontend_node, "maxlinear,mxl214")) {
+	if (!of_device_is_compatible(frontend_node, "maxlinear,mxl214")) {
 		ret = dev_err_probe(dev, -ENODEV,
 				    "%pOF: unsupported frontend %pOF\n",
 				    np, frontend_node);
@@ -2293,8 +2606,7 @@ static int histb_dmx_parse_frontend(struct histb_dmx_input *input,
 		return -ENOMEM;
 	}
 
-	frontend = is_hi3130 ? hi3130_get_frontend(client, remote.port) :
-			     mxl214_get_frontend(client, remote.port);
+	frontend = mxl214_get_frontend(client, remote.port);
 	if (IS_ERR(frontend)) {
 		ret = dev_err_probe(dev, PTR_ERR(frontend),
 				    "%pOF: frontend channel %u is not ready\n",
@@ -2302,10 +2614,6 @@ static int histb_dmx_parse_frontend(struct histb_dmx_input *input,
 		put_device(&client->dev);
 		return ret;
 	}
-	frontend->dvb = &input->adapter;
-	input->frontend_release = frontend->ops.release;
-	frontend->ops.release = histb_dmx_release_frontend;
-	kref_get(&input->dmx->ref);
 	input->frontend_client = client;
 	input->frontend = frontend;
 	ret = devm_add_action_or_reset(dev, histb_dmx_put_i2c_client, client);
@@ -2352,12 +2660,16 @@ static int histb_dmx_register_input(struct histb_dmx_input *input)
 {
 	struct device *dev = input->dmx->dev;
 	unsigned int id;
+	char *name;
 	int ret;
 
-	snprintf(input->adapter_name, sizeof(input->adapter_name),
-		 "HiSilicon HiSTB TS input %u", input->port);
-	ret = dvb_register_adapter(&input->adapter, input->adapter_name,
-				   THIS_MODULE, dev, adapter_nr);
+	name = devm_kasprintf(dev, GFP_KERNEL, "HiSilicon HiSTB TS input %u",
+			      input->port);
+	if (!name)
+		return -ENOMEM;
+
+	ret = dvb_register_adapter(&input->adapter, name, THIS_MODULE, dev,
+				   adapter_nr);
 	if (ret < 0)
 		return ret;
 	input->adapter_registered = true;
@@ -2428,10 +2740,6 @@ static int histb_dmx_register_input(struct histb_dmx_input *input)
 	return 0;
 
 error:
-	/* Published CA files can outlive this failed probe and its MMIO. */
-	mutex_lock(&input->dmx->ca_lock);
-	WRITE_ONCE(input->dmx->removed, true);
-	mutex_unlock(&input->dmx->ca_lock);
 	histb_dmx_unregister_input(input);
 	return ret;
 }
@@ -2618,14 +2926,10 @@ static int histb_dmx_restore_input_locked(struct histb_dmx_input *input)
 			continue;
 		if (!dmx->normal_csa2)
 			return -EOPNOTSUPP;
-		histb_dmx_clear_cw_locked(dmx, slot);
+		histb_dmx_advca_clear_group(slot);
 		histb_dmx_update_bits(dmx, HISTB_DMX_CA_ENTROPY, BIT(slot), 0);
-		if (input->ca_cw_valid[index][0])
-			histb_dmx_write_cw_locked(dmx, slot, 0,
-						  input->ca_cw[index][0]);
-		if (input->ca_cw_valid[index][1])
-			histb_dmx_write_cw_locked(dmx, slot, 1,
-						  input->ca_cw[index][1]);
+		/* 密文/明文两条通道要分开走，否则复位恢复后画面全黑。 */
+		histb_dmx_replay_cw_locked(dmx, input, index, slot);
 	}
 
 	for (id = 0; id < HISTB_DMX_HW_CHANNELS; id++) {
@@ -2656,16 +2960,11 @@ static int histb_dmx_probe(struct platform_device *pdev)
 	unsigned int port;
 	int ret;
 
-	dmx = kzalloc(sizeof(*dmx), GFP_KERNEL);
+	dmx = devm_kzalloc(dev, sizeof(*dmx), GFP_KERNEL);
 	if (!dmx)
 		return -ENOMEM;
 
-	kref_init(&dmx->ref);
-	dmx->dev = get_device(dev);
-	/* Registered first so every other devres cleanup precedes base put. */
-	ret = devm_add_action_or_reset(dev, histb_dmx_put_context, dmx);
-	if (ret)
-		return ret;
+	dmx->dev = dev;
 	INIT_DELAYED_WORK(&dmx->partial_work, histb_dmx_partial_work);
 	spin_lock_init(&dmx->reg_lock);
 	mutex_init(&dmx->ca_lock);
@@ -2868,10 +3167,6 @@ static void histb_dmx_remove(struct platform_device *pdev)
 {
 	struct histb_dmx *dmx = platform_get_drvdata(pdev);
 	unsigned int port;
-
-	mutex_lock(&dmx->ca_lock);
-	WRITE_ONCE(dmx->removed, true);
-	mutex_unlock(&dmx->ca_lock);
 
 	cancel_delayed_work_sync(&dmx->partial_work);
 	histb_dmx_disable_interrupts(dmx);
