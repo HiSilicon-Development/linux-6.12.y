@@ -15741,7 +15741,6 @@ static int histb_vdec_request_validate(struct media_request *request)
 	struct v4l2_ctrl_handler *hdl;
 	struct histb_vdec_ctx *ctx = NULL;
 	static const u32 mpeg2_controls[] = {
-		V4L2_CID_STATELESS_MPEG2_SEQUENCE,
 		V4L2_CID_STATELESS_MPEG2_PICTURE,
 	};
 	static const u32 vp8_controls[] = {
@@ -15758,16 +15757,9 @@ static int histb_vdec_request_validate(struct media_request *request)
 		V4L2_CID_STATELESS_AVS_DECODE_PARAMS,
 	};
 	static const u32 h264_controls[] = {
-		V4L2_CID_STATELESS_H264_SPS,
-		V4L2_CID_STATELESS_H264_PPS,
-		V4L2_CID_STATELESS_H264_SCALING_MATRIX,
-		V4L2_CID_STATELESS_H264_SLICE_PARAMS,
 		V4L2_CID_STATELESS_H264_DECODE_PARAMS,
 	};
 	static const u32 hevc_controls[] = {
-		V4L2_CID_STATELESS_HEVC_SPS,
-		V4L2_CID_STATELESS_HEVC_PPS,
-		V4L2_CID_STATELESS_HEVC_SLICE_PARAMS,
 		V4L2_CID_STATELESS_HEVC_DECODE_PARAMS,
 	};
 	const u32 *required = NULL;
