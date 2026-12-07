@@ -155,6 +155,7 @@ static int mv310_register_mmc_mux(struct device *dev, void __iomem *base,
  * so those gates deliberately have no invented fixed-rate parent.
  */
 static const struct hisi_gate_clock mv310_gate_clks[] = {
+	{ HI3798MV310_ADAC_CLK, "mv310_adac", NULL, 0, 0x114, 0, 0 },
 	{ HI3798MV310_AIAO_CLK, "mv310_aiao", "mv310_aiao_mux",
 	  CLK_SET_RATE_PARENT, 0x118, 0, 0 },
 	{ HI3798MV310_MMC0_BIU, "mv310_mmc0_biu", NULL, 0, 0xa0, 0, 0 },
@@ -350,8 +351,10 @@ static int mv310_gpu_set_rate(struct clk_hw *hw, unsigned long rate,
 	if (i == ARRAY_SIZE(mv310_gpu_rates))
 		return -EINVAL;
 	spin_lock_irqsave(&hisi_clk_lock, flags);
-	value = (readl(gpu->base + 0x124) & ~7U) | i;
+	/* MV310 GPU clock mux requires BIT(9) set and BIT(10) pulse to latch */
+	value = (readl(gpu->base + 0x124) & ~0x407U) | BIT(9) | i;
 	writel(value, gpu->base + 0x124);
+	writel(value | BIT(10), gpu->base + 0x124);
 	value = readl(gpu->base + 0x124) & 7;
 	if (value != i) {
 		/* CCF ignores set_rate errors: stop before OPP can lower voltage. */
