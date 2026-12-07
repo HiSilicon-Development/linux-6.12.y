@@ -40,6 +40,7 @@
 #define  TIANLAI_DATA_BITS_MASK	GENMASK(23, 22)
 
 #define TIANLAI_ADAC2			0x160
+#define TIANLAI_ADAC3			0x164
 #define  TIANLAI_PD_VREF		BIT(2)
 #define  TIANLAI_PD_CTCM_BIAS		BIT(3)
 #define  TIANLAI_PD_BIAS		BIT(4)
@@ -73,6 +74,7 @@ struct hi3798cv200_tianlai {
 	unsigned int rate;
 	bool powered;
 	bool muted;
+	bool is_v730;
 };
 
 static unsigned int tianlai_rate_code(unsigned int rate)
@@ -112,15 +114,71 @@ static int tianlai_apply_mute(struct hi3798cv200_tianlai *tianlai,
 	if (ret)
 		return ret;
 
-	ret = regmap_update_bits(tianlai->regmap, TIANLAI_ADAC2,
-				 TIANLAI_ANALOG_MUTE_MASK,
-				 mute ? TIANLAI_ANALOG_MUTE_MASK : 0);
-	if (ret)
-		return ret;
+	if (!tianlai->is_v730) {
+		ret = regmap_update_bits(tianlai->regmap, TIANLAI_ADAC2,
+					 TIANLAI_ANALOG_MUTE_MASK,
+					 mute ? TIANLAI_ANALOG_MUTE_MASK : 0);
+		if (ret)
+			return ret;
+	}
 
 	if (!mute && tianlai->mute_gpio)
 		gpiod_set_value_cansleep(tianlai->mute_gpio, 0);
 
+	return 0;
+}
+
+static int tianlai_v730_power_up(struct hi3798cv200_tianlai *tianlai)
+{
+	struct regmap *rm = tianlai->regmap;
+	u32 v;
+	int ret;
+
+	ret = clk_prepare_enable(tianlai->clk);
+	if (ret)
+		return ret;
+
+	/* Hi3798MV310 Tianlai V730 pop-free power-up sequence */
+	regmap_update_bits(rm, TIANLAI_ADAC3, BIT(21), BIT(21));
+	regmap_update_bits(rm, TIANLAI_ADAC3, BIT(21) | BIT(23), 0);
+	reset_control_assert(tianlai->reset);
+	reset_control_deassert(tianlai->reset);
+	msleep(1);
+
+	regmap_update_bits(rm, TIANLAI_ADAC0, GENMASK(31, 28), 0);
+	regmap_update_bits(rm, TIANLAI_ADAC0, 0x7f7f, 0x7f7f);
+	regmap_update_bits(rm, TIANLAI_ADAC0, BIT(23) | BIT(22), BIT(22));
+	regmap_update_bits(rm, TIANLAI_ADAC1, GENMASK(7, 0), 0x8a);
+	regmap_update_bits(rm, TIANLAI_ADAC2, BIT(10), BIT(10));
+	regmap_read(rm, TIANLAI_ADAC2, &v);
+	regmap_write(rm, TIANLAI_ADAC2, ((v & ~BIT(1)) | BIT(2)) & 0xffffff27U);
+	regmap_read(rm, TIANLAI_ADAC3, &v);
+	regmap_write(rm, TIANLAI_ADAC3,
+		     (((((v & 0xfeffffU) | 0x10000U) & 0xffffcfffU) | 0xc00U) & ~BIT(7)) | BIT(0));
+	regmap_update_bits(rm, TIANLAI_ADAC2, BIT(8) | GENMASK(7, 6), BIT(8));
+	regmap_update_bits(rm, TIANLAI_ADAC3, BIT(0) | BIT(18) | BIT(6), BIT(0) | BIT(18));
+	regmap_update_bits(rm, TIANLAI_ADAC0, GENMASK(31, 30), 0);
+	regmap_update_bits(rm, TIANLAI_ADAC2, BIT(9) | BIT(4) | GENMASK(3, 2), BIT(9));
+	regmap_update_bits(rm, TIANLAI_ADAC3, BIT(5) | BIT(16) | BIT(15) | BIT(14), BIT(14));
+	msleep(200);
+	regmap_update_bits(rm, TIANLAI_ADAC3, BIT(14), 0);
+	msleep(200);
+	regmap_update_bits(rm, TIANLAI_ADAC2, GENMASK(7, 6) | BIT(1), 0);
+	regmap_update_bits(rm, TIANLAI_ADAC3, BIT(17), 0);
+	msleep(200);
+	regmap_update_bits(rm, TIANLAI_ADAC2, BIT(10) | BIT(9) | BIT(5) | BIT(2), BIT(10) | BIT(2));
+	regmap_update_bits(rm, TIANLAI_ADAC0, GENMASK(29, 28), 0);
+	regmap_update_bits(rm, TIANLAI_ADAC3, BIT(6), BIT(6));
+	regmap_update_bits(rm, TIANLAI_ADAC2, GENMASK(15, 13), BIT(14));
+	regmap_update_bits(rm, TIANLAI_ADAC1, TIANLAI_DATA_BITS_MASK, 0);
+	tianlai_set_rate(tianlai, tianlai->rate);
+	regmap_update_bits(rm, TIANLAI_ADAC0,
+			   TIANLAI_DACR_VOLUME_MASK | TIANLAI_DACL_VOLUME_MASK,
+			   FIELD_PREP(TIANLAI_DACR_VOLUME_MASK, 0x06) |
+			   FIELD_PREP(TIANLAI_DACL_VOLUME_MASK, 0x06));
+
+	tianlai_apply_mute(tianlai, tianlai->muted);
+	tianlai->powered = true;
 	return 0;
 }
 
@@ -131,6 +189,8 @@ static int tianlai_power_up(struct hi3798cv200_tianlai *tianlai)
 
 	if (tianlai->powered)
 		return 0;
+	if (tianlai->is_v730)
+		return tianlai_v730_power_up(tianlai);
 
 	ret = reset_control_assert(tianlai->reset);
 	if (ret)
@@ -454,6 +514,8 @@ static int hi3798cv200_tianlai_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to assert DAC reset\n");
 
+	tianlai->is_v730 = !!of_device_is_compatible(dev->of_node,
+						     "hisilicon,hi3798mv310-tianlai-codec");
 	tianlai->rate = 48000;
 	tianlai->muted = true;
 	mutex_init(&tianlai->lock);
@@ -465,6 +527,7 @@ static int hi3798cv200_tianlai_probe(struct platform_device *pdev)
 
 static const struct of_device_id hi3798cv200_tianlai_of_match[] = {
 	{ .compatible = "hisilicon,hi3798cv200-tianlai-codec" },
+	{ .compatible = "hisilicon,hi3798mv310-tianlai-codec" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, hi3798cv200_tianlai_of_match);
